@@ -1,0 +1,255 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Minimal WireGuard VPN on EC2 (full tunnel).
+  Client egress IP becomes this instance's Elastic IP.
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t4g.micro]
+    Description: EC2 instance type
+
+  AllowedClientCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: >
+      CIDR allowed to reach WireGuard UDP 51820.
+      Restrict to your public IP/32 in production.
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-igw'
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      MapPublicIpOnLaunch: false
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public'
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-rt'
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  VpnSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: WireGuard VPN
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: udp
+          FromPort: 51820
+          ToPort: 51820
+          CidrIp: !Ref AllowedClientCidr
+          Description: WireGuard
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref AllowedClientCidr
+          Description: SSH (optional; SSM also works)
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-sg'
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref InstanceRole
+
+  VpnInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: AttachGateway
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref LatestAmiId
+      SubnetId: !Ref PublicSubnet
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds:
+        - !Ref VpnSecurityGroup
+      SourceDestCheck: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-wireguard'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y wireguard-tools iptables-nft qrencode
+
+          mkdir -p /etc/wireguard
+          umask 077
+          wg genkey | tee /etc/wireguard/server_private.key | wg pubkey > /etc/wireguard/server_public.key
+          wg genkey | tee /etc/wireguard/client_private.key | wg pubkey > /etc/wireguard/client_public.key
+
+          SERVER_PRIV=$(cat /etc/wireguard/server_private.key)
+          SERVER_PUB=$(cat /etc/wireguard/server_public.key)
+          CLIENT_PRIV=$(cat /etc/wireguard/client_private.key)
+          CLIENT_PUB=$(cat /etc/wireguard/client_public.key)
+
+          # Wait until Elastic IP is associated (MapPublicIpOnLaunch is false)
+          PUBLIC_IP=""
+          TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" || true)
+          for i in $(seq 1 90); do
+            if [[ -n "$TOKEN" ]]; then
+              PUBLIC_IP=$(curl -s --max-time 2 -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/public-ipv4 || true)
+            else
+              PUBLIC_IP=$(curl -s --max-time 2 http://169.254.169.254/latest/meta-data/public-ipv4 || true)
+            fi
+            if [[ -n "$PUBLIC_IP" ]]; then
+              break
+            fi
+            sleep 2
+          done
+          if [[ -z "$PUBLIC_IP" ]]; then
+            echo "ERROR: public IPv4 not available (EIP association timeout)" >&2
+            exit 1
+          fi
+          echo "$PUBLIC_IP" > /etc/wireguard/public_ip.txt
+
+          cat > /etc/wireguard/wg0.conf <<EOF
+          [Interface]
+          Address = 10.66.66.1/24
+          ListenPort = 51820
+          PrivateKey = $SERVER_PRIV
+          PostUp = iptables -t nat -A POSTROUTING -o $(ip -o -4 route show to default | awk '{print $5}' | head -1) -j MASQUERADE
+          PostUp = iptables -A FORWARD -i wg0 -j ACCEPT
+          PostUp = iptables -A FORWARD -o wg0 -j ACCEPT
+          PostDown = iptables -t nat -D POSTROUTING -o $(ip -o -4 route show to default | awk '{print $5}' | head -1) -j MASQUERADE
+          PostDown = iptables -D FORWARD -i wg0 -j ACCEPT
+          PostDown = iptables -D FORWARD -o wg0 -j ACCEPT
+
+          [Peer]
+          PublicKey = $CLIENT_PUB
+          AllowedIPs = 10.66.66.2/32
+          EOF
+          sed -i 's/^[[:space:]]*//' /etc/wireguard/wg0.conf
+
+          # Full tunnel: all client IPv4 traffic via VPN (this is what changes public IP)
+          cat > /etc/wireguard/client.conf <<EOF
+          [Interface]
+          PrivateKey = $CLIENT_PRIV
+          Address = 10.66.66.2/32
+          DNS = 1.1.1.1
+
+          [Peer]
+          PublicKey = $SERVER_PUB
+          Endpoint = $PUBLIC_IP:51820
+          AllowedIPs = 0.0.0.0/0
+          PersistentKeepalive = 25
+          EOF
+          sed -i 's/^[[:space:]]*//' /etc/wireguard/client.conf
+
+          # Split-tunnel example (IP will NOT change for general web traffic)
+          cat > /etc/wireguard/client-split.conf <<EOF
+          [Interface]
+          PrivateKey = $CLIENT_PRIV
+          Address = 10.66.66.2/32
+          DNS = 1.1.1.1
+
+          [Peer]
+          PublicKey = $SERVER_PUB
+          Endpoint = $PUBLIC_IP:51820
+          AllowedIPs = 10.66.66.0/24
+          PersistentKeepalive = 25
+          EOF
+          sed -i 's/^[[:space:]]*//' /etc/wireguard/client-split.conf
+
+          sysctl -w net.ipv4.ip_forward=1
+          echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/99-wireguard.conf
+
+          systemctl enable --now wg-quick@wg0
+          chmod 600 /etc/wireguard/client.conf /etc/wireguard/client-split.conf
+          qrencode -t ansiutf8 < /etc/wireguard/client.conf > /etc/wireguard/client.qr.txt || true
+          touch /etc/wireguard/READY
+
+  ElasticIp:
+    Type: AWS::EC2::EIP
+    DependsOn: AttachGateway
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-eip'
+
+  AssociateEip:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt ElasticIp.AllocationId
+      InstanceId: !Ref VpnInstance
+
+Outputs:
+  PublicIp:
+    Description: VPN server public IP (client egress IP after full-tunnel connect)
+    Value: !Ref ElasticIp
+
+  InstanceId:
+    Description: EC2 instance ID
+    Value: !Ref VpnInstance
+
+  FetchClientConfigHint:
+    Description: Command to fetch full-tunnel client config via SSM
+    Value: !Sub >
+      aws ssm start-session --target ${VpnInstance}
+      --document-name AWS-StartInteractiveCommand
+      --parameters command="sudo cat /etc/wireguard/client.conf"
